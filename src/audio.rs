@@ -4,12 +4,13 @@
 use crate::config::Config;
 use std::{collections::{HashMap, HashSet}, ffi::c_void, ptr};
 use crate::icons::IdentityResolver;
+use crate::volume_memory::{RememberedVolume, VolumeMemory};
 use windows::{
     core::{GUID, Interface},
     Win32::{
         Foundation::PROPERTYKEY,
         Media::Audio::{
-            eMultimedia, eRender, AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
+            eMultimedia, eRender, AudioSessionState, AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE,
             IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
             ISimpleAudioVolume, MMDeviceEnumerator,
         },
@@ -71,6 +72,10 @@ pub struct Audio {
     pub master_level: f32,
     pub master_muted: bool,
     current_id: String,
+    // Remember which session instances were seen on the *selected* endpoint.
+    // A newly-created instance receives its saved value once, never continuously.
+    seen_sessions: HashSet<String>,
+    memory: VolumeMemory,
 }
 impl Audio {
     pub fn new() -> windows::core::Result<Self> {
@@ -82,6 +87,7 @@ impl Audio {
             master_endpoint: None, master_meter: None, master_peak: 0.0,
             devices: Vec::new(), sessions: Vec::new(),
             master_level: 0.0, master_muted: false, current_id: String::new(),
+            seen_sessions: HashSet::new(), memory: VolumeMemory::load(),
         };
         // The audio service may be running without an active output (for
         // example, while a USB headset is being unplugged). Keep the endpoint
@@ -100,7 +106,13 @@ impl Audio {
                 return Err(error);
             }
         };
-        self.current_id = device_id(&current)?;
+        let next_device_id = device_id(&current)?;
+        let device_changed = self.current_id != next_device_id;
+        // Capture external Windows mixer changes *before* discarding old COM
+        // controls. On a device change, only old-endpoint controls are read;
+        // never learn the new endpoint's inherited volume before restoring it.
+        self.observe_current_sessions();
+        self.current_id = next_device_id;
         let all = unsafe { self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
         let count = unsafe { all.GetCount()? };
         self.devices.clear();
@@ -124,14 +136,17 @@ impl Audio {
         self.master_muted = unsafe { endpoint.GetMute().map(|v| v.as_bool()).unwrap_or(false) }
             || self.master_level <= f32::EPSILON;
 
-        // A session manager only enumerates sessions on its own endpoint. A game
-        // may keep rendering to the *previous* endpoint after the default output
-        // changes. Enumerate every active endpoint so its mixer row does not vanish.
-        // Process/executable grouping also collapses duplicate application rows.
+        // Enumerate all endpoints to keep familiar application rows for games
+        // still rendering to an older endpoint, but only control/read the selected
+        // endpoint. Never write to a session on some other output device.
         let mut groups: HashMap<String, usize> = HashMap::new();
         let mut observed_pids: HashSet<u32> = HashSet::new();
-        let mut priorities: Vec<u8> = Vec::new();
-        // Prefer the default endpoint when deriving a representative volume.
+        // Windows can retain an inactive Core Audio session after its creator
+        // exits. Cache liveness once per PID instead of opening the process
+        // repeatedly when an app has sessions across multiple endpoints.
+        let mut exited_pids: HashMap<u32, bool> = HashMap::new();
+        let mut new_seen_sessions = HashSet::new();
+        // The selected endpoint is always enumerated first.
         let mut endpoints: Vec<IMMDevice> = vec![current.clone()];
         for n in 0..count {
             if let Ok(device) = unsafe { all.Item(n) } {
@@ -148,14 +163,21 @@ impl Audio {
                 let Ok(control) = (unsafe { sessions.GetSession(i) }) else { continue; };
                 let state = unsafe { control.GetState().ok() };
                 if state == Some(AudioSessionStateExpired) { continue; }
-                let priority: u8 = (if state == Some(AudioSessionStateActive) { 2 } else { 0 })
-                    + (if endpoint_index == 0 { 1 } else { 0 });
+                let is_selected = endpoint_index == 0;
                 let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue; };
                 let pid = unsafe { control2.GetProcessId().unwrap_or(0) };
+                // A Core Audio session can remain marked Active even after
+                // its owning process exits. Check all non-system PIDs, not
+                // just Inactive sessions, before presenting a mixer row.
+                // Failed/denied process queries are NOT proof of exit; keep
+                // those rows visible. The volume memory is never deleted here.
+                let process_exited = if pid != 0 {
+                    *exited_pids.entry(pid).or_insert_with(|| crate::icons::process_definitely_exited(pid))
+                } else { false };
+                if !session_visible(state, process_exited) { continue; }
                 let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue; };
-                let level = unsafe { volume.GetMasterVolume().unwrap_or(1.0) };
-                let muted = unsafe { volume.GetMute().map(|v| v.as_bool()).unwrap_or(false) }
-                    || level <= f32::EPSILON;
+                let mut level = unsafe { volume.GetMasterVolume().unwrap_or(1.0) };
+                let mut muted = unsafe { volume.GetMute().map(|v| v.as_bool()).unwrap_or(false) };
                 let meter = control.cast::<IAudioMeterInformation>().ok();
                 let supplied_name = unsafe { control.GetDisplayName().ok() }
                     .map(|p| take_com_string(p.0)).unwrap_or_default();
@@ -193,16 +215,46 @@ impl Audio {
                 } else {
                     format!("pid:{pid}")
                 };
+                // Session instance IDs are stable for the session lifetime, not
+                // for the app across relaunches. The app+device pair is the
+                // persistent identity; instance IDs only detect new sessions.
+                if is_selected {
+                    let instance_id = unsafe { control2.GetSessionInstanceIdentifier().ok() }
+                        .map(|p| take_com_string(p.0))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("{}:{i}", group_key));
+                    let instance_key = format!("{}|{}", self.current_id, instance_id);
+                    let was_seen = self.seen_sessions.contains(&instance_key);
+                    new_seen_sessions.insert(instance_key);
+                    let remembered = self.memory.get(&self.current_id, &group_key);
+                    if (device_changed || !was_seen) && remembered.is_some() {
+                        let saved = remembered.unwrap();
+                        // Only apply to this endpoint. Keep mute distinct from
+                        // gain, including a remembered 0% value.
+                        if unsafe { volume.SetMasterVolume(saved.level, ptr::null()) }.is_ok() {
+                            level = saved.level;
+                        }
+                        if unsafe { volume.SetMute(saved.muted, ptr::null()) }.is_ok() {
+                            muted = saved.muted;
+                        }
+                    } else if remembered.is_none() {
+                        // First sighting: adopt Windows' value, don't force a
+                        // default or copy an old device's preference.
+                        self.memory.remember(&self.current_id, &group_key,
+                            RememberedVolume { level, muted });
+                    }
+                }
                 if let Some(&ix) = groups.get(&group_key) {
                     let entry = &mut self.sessions[ix];
-                    entry.volumes.push(volume);
-                    if let Some(meter) = meter { entry.meters.push(meter); }
-                    // Prefer active sessions; among equally active sessions,
-                    // prefer the currently selected default endpoint.
-                    if priority > priorities[ix] {
-                        priorities[ix] = priority;
-                        entry.level = level;
-                        entry.muted = muted;
+                    if is_selected {
+                        entry.volumes.push(volume);
+                        if let Some(meter) = meter { entry.meters.push(meter); }
+                        // Only currently selected endpoint sessions influence
+                        // the displayed gain, mute and activity.
+                        if entry.volumes.len() == 1 {
+                            entry.level = level;
+                            entry.muted = muted;
+                        }
                     }
                     entry.is_system_sounds |= is_system_sounds;
                     if entry.session_icon.is_none() { entry.session_icon = icon; }
@@ -212,23 +264,53 @@ impl Audio {
                     let ix = self.sessions.len();
                     let previous_peak = previous_peaks.get(&group_key).copied().unwrap_or(0.0);
                     groups.insert(group_key.clone(), ix);
-                    priorities.push(priority);
+                    // For an app still routed to another output, display its
+                    // saved level on this device without controlling old audio.
+                    let remembered = self.memory.get(&self.current_id, &group_key);
+                    if !is_selected {
+                        level = remembered.map(|r| r.level).unwrap_or(1.0);
+                        muted = remembered.map(|r| r.muted).unwrap_or(false);
+                    }
                     self.sessions.push(Session {
                         key: group_key, name, executable, app_user_model_id: aumid,
                         session_icon: icon, is_system_sounds,
-                        volumes: vec![volume], meters: meter.into_iter().collect(),
-                        peak: previous_peak,
+                        volumes: if is_selected { vec![volume] } else { Vec::new() },
+                        meters: if is_selected { meter.into_iter().collect() } else { Vec::new() },
+                        peak: if is_selected { previous_peak } else { 0.0 },
                         level, muted,
                     });
                 }
             }
         }
+        self.seen_sessions = new_seen_sessions;
         self.identities.retain_active(&observed_pids);
+        self.memory.save_if_due();
         self.sessions.sort_by(|a,b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         Ok(())
     }
+    /// Record changes made in the Windows mixer or by another application.
+    /// This runs only for session controls that we already enumerated. A newly
+    /// opened session is restored before it is ever learned as a new baseline.
+    fn observe_current_sessions(&mut self) {
+        if self.current_id.is_empty() { return; }
+        for session in &self.sessions {
+            let Some(volume) = session.volumes.first() else { continue; };
+            if let (Ok(level), Ok(muted)) = (unsafe { volume.GetMasterVolume() },
+                                              unsafe { volume.GetMute() }) {
+                self.memory.remember(&self.current_id, &session.key,
+                    RememberedVolume { level, muted: muted.as_bool() });
+            }
+        }
+        self.memory.save_if_due();
+    }
+
+    pub fn flush_memory(&mut self) { self.observe_current_sessions(); let _ = self.memory.flush(); }
+    pub fn save_memory_if_due(&mut self) { self.memory.save_if_due(); }
+
     fn clear_output_state(&mut self) {
+        self.observe_current_sessions();
         self.current_id.clear();
+        self.seen_sessions.clear();
         self.devices.clear();
         self.sessions.clear();
         self.master_endpoint = None;
@@ -271,8 +353,7 @@ impl Audio {
             // Previously the peak was displayed independent of session volume:
             // Chrome at 3% could still have a nearly full-width visualizer.
             // Approximate the post-session-gain signal for display instead.
-            // Do not apply the default endpoint gain to every session here:
-            // grouped apps can still be rendering to a different endpoint.
+            // The displayed session gain only represents the selected endpoint.
             let target = effective_peak(raw, session.level,
                 session.muted || self.master_muted);
             let next = smooth_peak(session.peak, target).min(unit(session.level));
@@ -283,6 +364,7 @@ impl Audio {
     }
     pub fn set_level(&mut self, index: usize, value: f32) {
         if let Some(session) = self.sessions.get_mut(index) {
+            if !value.is_finite() { return; }
             let value = value.clamp(0.0, 1.0);
             let mute = value <= f32::EPSILON;
             for v in &session.volumes {
@@ -291,6 +373,8 @@ impl Audio {
             }
             session.level = value;
             session.muted = mute;
+            self.memory.remember(&self.current_id, &session.key,
+                RememberedVolume { level: value, muted: mute });
             // Keep the visualizer inside the new thumb immediately, even while
             // slider changes are still waiting for the next meter sample.
             session.peak = if mute { 0.0 } else { session.peak.min(value) };
@@ -301,6 +385,8 @@ impl Audio {
             let mute = !session.muted;
             for v in &session.volumes { let _ = unsafe { v.SetMute(mute, ptr::null()) }; }
             session.muted = mute;
+            self.memory.remember(&self.current_id, &session.key,
+                RememberedVolume { level: session.level, muted: mute });
         }
     }
     pub fn set_master(&mut self, value: f32) {
@@ -320,6 +406,15 @@ impl Audio {
             if unsafe { endpoint.SetMute(mute, ptr::null()) }.is_ok() { self.master_muted = mute; }
         }
     }
+}
+
+// Active/Inactive describes Windows audio activity, not process liveness.
+// A paused but running application stays visible; any confirmed exited owner
+// disappears, even if the stale Windows session still says Active. PID=0 and
+// inaccessible processes are conservatively treated as not confirmed exited.
+// The saved app/device levels are independent of mixer-row visibility.
+fn session_visible(state: Option<AudioSessionState>, process_exited: bool) -> bool {
+    state != Some(AudioSessionStateExpired) && !process_exited
 }
 
 // Normalize Windows meter and slider values before applying gain. This also
@@ -344,7 +439,23 @@ fn smooth_peak(previous: f32, measured: f32) -> f32 {
 
 #[cfg(test)]
 mod peak_tests {
-    use super::{effective_peak, smooth_peak, unit};
+    use super::{effective_peak, smooth_peak, unit, session_visible};
+    use windows::Win32::Media::Audio::{AudioSessionStateActive, AudioSessionStateInactive, AudioSessionStateExpired};
+
+    #[test]
+    fn closed_app_disappears_but_paused_or_playing_app_remains() {
+        // Closed app: hide both stale Active and Inactive Windows sessions.
+        assert!(!session_visible(Some(AudioSessionStateInactive), true));
+        assert!(!session_visible(Some(AudioSessionStateActive), true));
+        // Running but quiet/paused and running with audio both remain.
+        assert!(session_visible(Some(AudioSessionStateInactive), false));
+        assert!(session_visible(Some(AudioSessionStateActive), false));
+        assert!(!session_visible(Some(AudioSessionStateExpired), false));
+        assert!(!session_visible(Some(AudioSessionStateExpired), true));
+        // Missing state or inaccessible process => keep rather than hide.
+        assert!(session_visible(None, false));
+        assert!(!session_visible(None, true));
+    }
 
     #[test]
     fn chrome_visualizer_obeys_3_and_65_percent_levels() {

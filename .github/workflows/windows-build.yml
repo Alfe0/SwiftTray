@@ -51,6 +51,12 @@ jobs:
       - name: Build unsigned MSIX for Store submission review
         shell: pwsh
         run: ./packaging/msix/Build-MSIX.ps1 -RepoRoot $PWD.Path -SkipCargo
+      - name: Verify packaged EXE matches portable EXE
+        shell: pwsh
+        run: |
+          $a=(Get-FileHash release/SwiftTray.exe -Algorithm SHA256).Hash
+          $b=(Get-FileHash packaging/msix/Output/stage/VFS/ProgramFilesX64/SwiftTray/SwiftTray.exe -Algorithm SHA256).Hash
+          if($a -ne $b) { throw "CI portable and MSIX executables differ" }
       - name: Upload unsigned MSIX (not a public release asset)
         uses: actions/upload-artifact@v4
         with:

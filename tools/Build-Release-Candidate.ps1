@@ -48,6 +48,7 @@ try {
     Write-Host "SHA256: $hash" -ForegroundColor Green
     if ($BuildMSIX) {
       & (Join-Path $root 'packaging\msix\Build-MSIX.ps1') -RepoRoot $root -SkipCargo
+      & (Join-Path $PSScriptRoot 'Verify-Release-Assets.ps1') -RepoRoot $root
     }
     Write-Host 'NOT PUBLISHED. Test portable updater and Store MSIX before release.' -ForegroundColor Yellow
   } finally { Pop-Location }

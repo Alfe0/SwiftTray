@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Tag -cnotmatch '^v([0-9]+)\.([0-9]+)\.([0-9]+)$') {
-  throw "Stable release tags must look like v1.0.2 (got '$Tag')"
+  throw "Stable release tags must look like v1.1.0 (got '$Tag')"
 }
 $expected = $Tag.Substring(1)
 $root = (Resolve-Path -LiteralPath $RepoRoot).Path

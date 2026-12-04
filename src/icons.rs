@@ -35,6 +35,8 @@ extern "system" {
     fn QueryFullProcessImageNameW(handle: isize, flags: u32, buffer: *mut u16, len: *mut u32) -> i32;
     fn GetApplicationUserModelId(handle: isize, len: *mut u32, data: *mut u16) -> i32;
     fn CloseHandle(handle: isize) -> i32;
+    fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
+    fn GetLastError() -> u32;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
     fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
     fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
@@ -72,6 +74,24 @@ fn is_engine(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with("\\msedgewebview2.exe") || lower.ends_with("/msedgewebview2.exe")
         || lower.ends_with("\\webview2loader.exe")
+}
+
+/// True only when Windows confirms the owning process has exited.
+/// Unknown/access-denied processes are kept visible, rather than hiding
+/// protected or sandboxed apps whose process we cannot inspect.
+pub fn process_definitely_exited(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        // ERROR_INVALID_PARAMETER means the PID no longer exists. An access
+        // denied error is not evidence that an application has closed.
+        return unsafe { GetLastError() } == 87;
+    }
+    // WAIT_OBJECT_0: exited. WAIT_TIMEOUT: still running.
+    // WAIT_FAILED: inaccessible/unknown; preserve the row.
+    let exited = unsafe { WaitForSingleObject(handle, 0) } == 0;
+    unsafe { CloseHandle(handle); }
+    exited
 }
 
 fn process_info(pid: u32) -> (Option<String>, Option<String>) {

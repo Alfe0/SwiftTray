@@ -99,7 +99,7 @@ pub const BLACKNESS:u32=0x00000042;
 pub const NIF_MESSAGE:u32=1; pub const NIF_ICON:u32=2; pub const NIF_TIP:u32=4;
 // Required to show the standard Windows tooltip when using NOTIFYICON_VERSION_4.
 pub const NIF_SHOWTIP:u32=0x00000080;
-pub const NIM_ADD:u32=0; pub const NIM_DELETE:u32=2; pub const NIM_SETVERSION:u32=4;
+pub const NIM_ADD:u32=0; pub const NIM_MODIFY:u32=1; pub const NIM_DELETE:u32=2; pub const NIM_SETVERSION:u32=4;
 pub const NOTIFYICON_VERSION_4:u32=4;
 pub const TPM_LEFTALIGN:u32=0; pub const TPM_BOTTOMALIGN:u32=0x20; pub const TPM_RETURNCMD:u32=0x0100;
 pub const MF_STRING:u32=0; pub const MOD_NOREPEAT:u32=0x4000;

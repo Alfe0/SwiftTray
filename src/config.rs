@@ -68,6 +68,10 @@ pub struct Config {
     pub snip: Shortcut,
     // false: SwiftTray mint-to-teal brand colors; true: Windows accent color.
     pub use_windows_accent: bool,
+    // Visual-only preference: hide the output header in the mixer.
+    pub hide_toolbar: bool,
+    // default, outline, solid, color, waveform (old Lab values migrated in UI)
+    pub tray_icon_style: String,
     pub startup_prompt_seen: bool,
     pub toast_enabled: bool,
     pub toast_top_right: bool, // Retained for compatibility with existing settings.
@@ -85,6 +89,8 @@ impl Default for Config {
             switch: Shortcut::new(0x0001, b'O' as u32), // Alt + O
             snip: Shortcut::new(0x0001, b'S' as u32),   // Alt + S
             use_windows_accent: false,
+            hide_toolbar: false,
+            tray_icon_style: "default".into(),
             startup_prompt_seen: false,
             toast_enabled: true,
             toast_top_right: true,
@@ -97,7 +103,8 @@ impl Config {
         let root = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        root.join("SwiftTray").join("settings.json")
+        let folder = if crate::updates::is_experimental_build() { "SwiftTray-Lab" } else { "SwiftTray" };
+        root.join(folder).join("settings.json")
     }
     fn read_file(path: &Path) -> io::Result<Self> {
         let contents = fs::read(path)?;
@@ -164,6 +171,7 @@ mod appearance_tests {
     fn older_settings_default_to_swifttray_colors() {
         let config:Config=serde_json::from_str(r#"{"toast_enabled":false}"#).unwrap();
         assert!(!config.use_windows_accent);
+        assert!(!config.hide_toolbar);
         assert!(!config.toast_enabled);
     }
 
@@ -236,5 +244,23 @@ mod default_hotkeys_tests {
         assert_eq!(actual.popup,Shortcut::new(0,34));
         assert_eq!(actual.switch,Shortcut::new(0,35));
         assert_eq!(actual.snip,Shortcut::new(0,33));
+    }
+}
+
+#[cfg(test)]
+mod toolbar_preference_tests {
+    use super::Config;
+    #[test]
+    fn hide_toolbar_defaults_off_for_existing_users() {
+        let old:Config=serde_json::from_str(r#"{"use_windows_accent":true}"#).unwrap();
+        assert!(!old.hide_toolbar);
+    }
+    #[test]
+    fn hide_toolbar_persists_in_settings() {
+        let mut config=Config::default();
+        config.hide_toolbar=true;
+        let json=serde_json::to_string(&config).unwrap();
+        let restored:Config=serde_json::from_str(&json).unwrap();
+        assert!(restored.hide_toolbar);
     }
 }

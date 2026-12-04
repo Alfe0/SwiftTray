@@ -1,23 +1,47 @@
-# SwiftTray v1.0.2 — release operator checklist
+# SwiftTray v1.1.0 — controlled release checklist
 
-**Status:** prepared source candidate, not published. Last confirmed public GitHub release: `v1.0.1`.
+**Status:** prepared release candidate; **NOT published**.
+Previous public GitHub Release verified December 4, 2026: `v1.0.2`.
+The release package was prepared from the tested Final Lab Candidate 01 code. **All 19 Rust source files and all icon assets are byte-for-byte unchanged.** Only packaging metadata, release scripts and documentation were adjusted.
 
-## Never skip the release gates
+## Mandatory gates, in order
 
-1. Use a clean Windows 11 x64 machine with the Rust MSVC toolchain, C++ Build Tools, and Windows SDK.
-2. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Build-Release-Candidate.ps1 -BuildMSIX` from the repository root. This validates version, runs locked tests, builds EXE/sha256 and stages an UNSIGNED MSIX.
-3. Verify no `SWIFTTRAY_EXPERIMENTAL_BUILD` flag is embedded in the final EXE, and review the two SHA256 values. Never publish an experimental EXE.
-4. Run the **separate QA archive's isolated updater fixture** before checking a real release path. Also test failure recovery and non-writable folders, after backing up any real user installation.
-5. Verify portable EXE on Windows 11 and Windows 10 (prefer 22H2). Known testing observations: elevated foreground apps may block shortcuts; 10 VM slider may look choppy while audio remains correct.
-6. Test `Launch at startup` **inside a properly signed/test-installed MSIX**: enable, reboot/sign out, confirm tray; disable and confirm; test Windows Startup Apps override. Confirm `Open Store updates` opens Store. **Do not test by overwriting the production Store package**.
-7. Review changes against the last published v1.0.1, especially audio/shortcut files and store identity; run a malware/security check as appropriate. Confirm update security limitations (SHA256 stored in same release, no independent publisher signature).
-8. Commit/push the release-candidate source after tests pass. **Do not push a tag before the decision to draft the release.**
-9. Create and push exactly `v1.0.2` from the verified commit: the GitHub Actions tag job validates versions and creates a **DRAFT** release with `SwiftTray.exe` and `SwiftTray.sha256`; manually inspect/checksum the downloaded assets. Draft is not served by `releases/latest`.
-10. Publish the draft only after acceptance. Existing `v1.0.1` installations may need a **manual, one-time upgrade** if they lack the new updater. Do not claim automatic migration from old EXE without checking.
-11. Prepare an MSIX submission in Partner Center from the staged package using the approved package identity. Store certification and rollout occur separately from GitHub; never alter package Name/Publisher/Application Id/Executable.
+1. **Build on Windows 11 x64** using `01-VERIFY-AND-BUILD.ps1` at the top level of the supplied release kit. It checks original code/icon SHA256, validates versions, runs icon audit + Rust locked tests, builds EXE and unsigned MSIX. Nothing is published.
+2. Confirm successful Windows build and test logs. Confirm the final executable is **not experimental** and uses the expected GitHub repository `Alfe0/SwiftTray` as its update source. Production config path is `%LOCALAPPDATA%\SwiftTray`, unlike Lab.
+3. Compare SHA256 for portable `dist\Release-Candidate\SwiftTray.exe` and staged `packaging\msix\Output\stage\VFS\ProgramFilesX64\SwiftTray\SwiftTray.exe`. They should match (the builder verifies automatically). Verify `SwiftTray.sha256` and the generated MSIX manifest Identity `1.1.0.0`.
+4. Test **this exact v1.1.0 release build**, not just prior v1.0.3 Lab: portable launch, audio, Smart Volume Memory, startup, updater checks, rollback/failure handling, and correct hand-off of Store updates. Avoid installing a locally signed Store package on the actual host if the Store edition is present.
+5. Run Windows App Certification Kit where feasible, submit the unsigned official MSIX to Partner Center, and confirm matching Store identity. Windows 10 and Windows 11 MSIX final smoke checks and packaged startup remain pending; clean install and Discord test were deferred by choice.
+6. Compare source against current `origin/main` and review ALL intended differences, including release notes. Never overwrite newer public commits with stale archives. Never push test certificates, temporary VM files, or local data.
+7. Push a reviewed source commit to the intended `Alfe0/SwiftTray` branch. When CI succeeds, explicitly push tag `v1.1.0` for that verified commit. CI automatically prepares a **DRAFT**, not a published Release.
+8. Review the GitHub draft assets (`SwiftTray.exe` and `SwiftTray.sha256`) and their hashes, portable updater tests, then publish the draft intentionally. Unsigned MSIX is **only a CI artifact** for Partner Center, not a GitHub download.
+9. Submit the approved MSIX to Microsoft Partner Center separately; wait for certification. Store publication is not performed by GitHub Actions.
 
-## Why it is not ready for a live release yet
+## Critical compatibility details
 
-Source archive and version metadata are prepared, but final Windows compile of **this cleaned candidate**, real self-replacement/rollback test, and packaged Store behavior are not yet verified. This is not an installer and not a signed package.
+- GitHub portable users keep `%LOCALAPPDATA%\SwiftTray\settings.json`, with `volume-memory.json` added for v1.1.0. Existing preferences are loaded with backward-compatible defaults.
+- Preserve package Identity Name `MohammedAlfehaid.SwiftTray`, Publisher `CN=AF51EB05-4F62-4CEA-A009-91A47BA6CFD5`, Application Id `SWIFTTRAY`, x64 executable path and task Id `SwiftTrayStartup`.
+- Windows 10 VM demonstrated in-place MSIX upgrade **1.0.2.0 → 1.0.3.0** with the renamed `UpgradeTest` device preserved; the v1.1.0 Store update itself has NOT been tested or certified.
+- Final MSIX package version is `1.1.0.0`, greater than prior published/test versions.
+- Store signs accepted packages; do not ship an unsigned or test-signed MSIX for ordinary sideload distribution.
+- Light-mode appearance previews and mouse hiding during FPS-game camera control were documented and accepted without code changes. The Discord microphone interaction and a brand-new audio endpoint were not fully tested.
+- Verify permissions/rights for contributed tray artwork before distributing a new public release.
+- GitHub portable updater verifies SHA256 from the **same release**, not independent publisher authenticity; review its real replacement/rollback sequence on Windows.
 
-See the separate `SwiftTray-v1.0.2-QA-Kit.zip` for the offline updater test and tomorrow handoff checklist.
+## Safest PowerShell flow (ONLY after successful release build)
+
+From an existing, verified clone of `https://github.com/Alfe0/SwiftTray.git`, manually reconcile the package's `Source` tree. Verify `git remote -v` and `git status`, then run:
+
+```powershell
+git diff --check
+git diff --stat
+git status --short
+# Review every changed file. Only then commit:
+git add -A
+git commit -m "Prepare SwiftTray v1.1.0"
+git push origin main
+# After GitHub Actions green and explicit publication decision:
+git tag -a v1.1.0 -m "SwiftTray v1.1.0"
+git push origin v1.1.0
+```
+
+Pushing the tag creates a draft GitHub Release; editing the draft to public is a separate decision. Never run the above from a ZIP folder without `.git` or before reviewing the published repository's state.

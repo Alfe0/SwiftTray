@@ -1,12 +1,12 @@
 # Controlled version stamping ONLY; never creates a tag, pushes, or publishes.
-# Example: .\tools\Prepare-Release.ps1 -Version 1.0.2 -Apply
+# Example: .\tools\Prepare-Release.ps1 -Version 1.1.0 -Apply
 [CmdletBinding()]
 param(
   [Parameter(Mandatory=$true)][string]$Version,
   [switch]$Apply
 )
 $ErrorActionPreference='Stop'
-if ($Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a stable version such as 1.0.2' }
+if ($Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a stable version such as 1.1.0' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $paths = @('Cargo.toml','Cargo.lock','packaging\msix\AppxManifest.xml','README.md')
 foreach ($rel in $paths) {

@@ -8,6 +8,8 @@ fn main() {
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod volume_memory;
+#[cfg(windows)]
 mod config;
 #[cfg(windows)]
 mod capture;
@@ -31,6 +33,8 @@ mod startup;
 mod backdrop;
 #[cfg(windows)]
 mod brand;
+#[cfg(windows)]
+mod tray_theme;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]

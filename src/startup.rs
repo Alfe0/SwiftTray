@@ -129,6 +129,10 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
+    if crate::updates::is_experimental_build() {
+        return Err("Startup changes are disabled in SwiftTray Lab builds".into());
+    }
+
     if is_store_install() { return packaged_set_enabled(enabled); }
     let name = wide(ENTRY);
     if enabled {

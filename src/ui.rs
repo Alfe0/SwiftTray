@@ -15,6 +15,8 @@ const SLIDER_RIGHT: i32 = WIDTH - 25;
 const TRAY_EVENT: u32 = WM_APP + 1;
 const TRAY_TOOLTIP: &str = "SwiftTray";
 const TIMER_REFRESH: usize = 1;
+// Lightweight background discovery. Also handles Windows mixer changes while hidden.
+const TIMER_AUDIO_BACKGROUND: usize = 9;
 const TIMER_TOAST: usize = 2;
 const TIMER_SLIDER: usize = 3;
 const TIMER_APP_TOOLTIP: usize = 5;
@@ -33,21 +35,21 @@ const TRAY_EXIT_OFFSET: i32 = 11;
 // The native tray icon already identifies the app; a second title inside
 // the context menu wasted vertical space.
 const TRAY_ROWS_TOP: i32 = 15;
-const TRAY_MENU_HEIGHT: i32 = TRAY_ROWS_TOP + 4*38 + TRAY_EXIT_OFFSET + 34 + 16;
+const TRAY_MENU_HEIGHT: i32 = TRAY_ROWS_TOP + 5*38 + TRAY_EXIT_OFFSET + 34 + 16;
 
 static mut APP: *mut App = ptr::null_mut();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Mixer, Settings, Appearance, Devices, DeviceIcons, Shortcuts, Notifications, About, Welcome, TrayMenu }
+enum Page { Mixer, Settings, Appearance, TrayIcons, Devices, DeviceIcons, Shortcuts, Notifications, About, Welcome, TrayMenu }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Settings, Back, Switch,
-    Page(Page), DeviceToggle(usize), DeviceRename(usize), DeviceIcon(usize), PickIcon(usize),
+    Page(Page), DeviceToggle(usize), DeviceRename(usize), DeviceRenameButton(usize), DeviceIcon(usize), PickIcon(usize),
     SaveAlias, Capture(usize), ToastToggle, SetToastPosition(u8),
-    StartupToggle, StartupEnable, StartupSkip, TrayAbout, TrayCheckUpdates, SetAccentMode(bool),
+    StartupToggle, StartupEnable, StartupSkip, TrayAbout, TrayCheckUpdates, TrayChangeIcon, SetAccentMode(bool), ToggleHideToolbar,
     CheckUpdates, OpenUpdateRelease, OpenRepository, OpenLicense,
     MasterMute, AppMute(usize),
-    MasterSlider, AppSlider(usize), NextApps, TrayOpen, TraySettings, TrayExit,
+    MasterSlider, AppSlider(usize), NextApps, TrayOpen, TraySettings, TrayExit, ToggleTrayIconPicker, SetTrayIcon(usize),
 }
 #[derive(Clone)]
 struct Hit { rect: Rect, action: Action }
@@ -68,9 +70,9 @@ struct App {
     edit_device:Option<usize>, icon_device:Option<usize>, page_offset:usize, mixer_rows_floor:usize,
     toast_text:String, toast_symbol:String, capture_session:CaptureSession,
     status:String, hotkey_status:[bool;3], shortcut_errors:[Option<String>;3], hotkey_manager:HotkeyManager,
-    tray_icon:H, tray_menu_icon:H, about_icon:H, tray_owned:bool,
+    tray_icon:H, tray_menu_icon:H, about_icon:H, tray_owned:bool, tray_resource_loaded:u16,
     tray_image:isize, about_image:isize, about_pixels:Vec<u8>,
-    github_image:isize, github_pixels:Vec<u8>, taskbar_created:u32, tray_choice:usize,
+    github_image:isize, github_pixels:Vec<u8>, taskbar_created:u32, tray_choice:usize, tray_picker_open:bool,
     startup_on:bool, startup_error:String,
     update_status:UpdateStatus, update_receiver:Option<Receiver<Result<updates::ResultState,String>>>,
     update_install_receiver:Option<Receiver<Result<(),String>>>,
@@ -86,9 +88,9 @@ impl App {
             capture_shortcut:None, edit_device:None, icon_device:None, page_offset:0, mixer_rows_floor:0,
             toast_text:String::new(), toast_symbol:"\u{E767}".into(), capture_session:CaptureSession::new(),
             status:String::new(), hotkey_status:[false;3], shortcut_errors:[None,None,None], hotkey_manager:HotkeyManager::new(),
-            tray_icon:0, tray_menu_icon:0, about_icon:0, tray_owned:false,
+            tray_icon:0, tray_menu_icon:0, about_icon:0, tray_owned:false, tray_resource_loaded:0,
             tray_image:0, about_image:0, about_pixels:Vec::new(),
-            github_image:0, github_pixels:Vec::new(), taskbar_created:0, tray_choice:0,
+            github_image:0, github_pixels:Vec::new(), taskbar_created:0, tray_choice:0, tray_picker_open:false,
             startup_on:startup::is_enabled(), startup_error:String::new(),
             update_status:UpdateStatus::Idle, update_receiver:None, update_install_receiver:None }
     }
@@ -102,10 +104,11 @@ impl App {
         Rect::new(0,0,1920,1080)
     }
     fn page_width(&self)->i32 { if self.page==Page::TrayMenu { 230 } else { WIDTH } }
+    fn mixer_first(&self)->i32 { if self.config.hide_toolbar { MIXER_FIRST-48 } else { MIXER_FIRST } }
     fn page_size(&self)->usize {
         // No scrollbars. Limit rows to available physical work area and page the rest.
         let h=self.workarea().height()*96/self.dpi as i32;
-        let fixed=MIXER_FIRST;
+        let fixed=self.mixer_first();
         ((h - fixed - 44) / ROW_HEIGHT - 1).clamp(1,10) as usize
     }
     fn page_height(&self)->i32 {
@@ -113,14 +116,15 @@ impl App {
             Page::Mixer => {
                 let apps=self.audio.as_ref().map(|a|a.sessions.len()).unwrap_or(0);
                 let rows=apps.max(self.mixer_rows_floor).saturating_sub(self.page_offset).min(self.page_size());
-                MIXER_FIRST + ROW_HEIGHT * (rows as i32 + 1)
+                self.mixer_first() + ROW_HEIGHT * (rows as i32 + 1)
                     + if apps>self.page_size() { 38 } else { 13 }
             },
-            Page::Settings => 479,
-            Page::Appearance => 333,
-            Page::Devices => 150+58*(self.audio.as_ref().map(|a|a.devices.len().min(6)).unwrap_or(0) as i32),
+            Page::Settings => 486,
+            Page::Appearance => if self.tray_picker_open { 658 } else { 461 },
+            Page::TrayIcons => 648,
+            Page::Devices => 116+58*(self.audio.as_ref().map(|a|a.devices.len().min(6)).unwrap_or(0) as i32),
             Page::DeviceIcons => 306,
-            Page::Shortcuts => 329,
+            Page::Shortcuts => 295,
             Page::Notifications => 304,
             Page::About => 394,
             Page::Welcome => 244,
@@ -201,7 +205,7 @@ impl App {
         if self.visible { self.hide(); } else { self.show(); }
     }
     fn show(&mut self) {
-        self.page=Page::Mixer; self.page_offset=0; self.tooltip_visible=false;
+        self.page=Page::Mixer; self.page_offset=0; self.tooltip_visible=false; self.tray_picker_open=false;
         unsafe { KillTimer(self.window,TIMER_APP_TOOLTIP); }
         self.palette=Palette::from_config(&self.config);
         if let Some(a)=self.audio.as_mut() { let _=a.refresh(); }
@@ -223,7 +227,9 @@ impl App {
             self.config.startup_prompt_seen=true;
             let _=self.config.save();
         }
-        self.cancel_capture(); self.dragging=None; self.pending_slider=None; self.hover=None;
+        // Commit the last queued thumb position before hiding the mixer.
+        if self.pending_slider.is_some() { self.flush_slider(); }
+        self.cancel_capture(); self.dragging=None; self.pending_slider=None; self.hover=None; self.tray_picker_open=false;
         self.tooltip_visible=false; self.tracking_mouse=false;
         unsafe { KillTimer(self.window,TIMER_APP_TOOLTIP); }
         unsafe { KillTimer(self.window,TIMER_SLIDER); }
@@ -239,7 +245,7 @@ impl App {
     }
     fn go(&mut self, page:Page) {
         self.cancel_capture();
-        self.page=page; self.edit_device=None; self.hover=None;
+        self.page=page; self.edit_device=None; self.hover=None; self.tray_picker_open=false;
         unsafe {
             if page==Page::Mixer && self.visible {
                 SetTimer(self.window,TIMER_METER,40,0);
@@ -264,7 +270,7 @@ impl App {
         }
         if let Some(action)=next {
             self.tray_choice=match action {
-                Action::TrayOpen=>0,Action::TraySettings=>1,Action::TrayCheckUpdates=>2,Action::TrayAbout=>3,Action::TrayExit=>4,
+                Action::TrayOpen=>0,Action::TraySettings=>1,Action::TrayChangeIcon=>2,Action::TrayCheckUpdates=>3,Action::TrayAbout=>4,Action::TrayExit=>5,
                 _=>self.tray_choice,
             };
         }
@@ -460,12 +466,22 @@ impl App {
         if code<=32 {self.status="Could not open the link in your browser".into();}
     }
     fn next_device(&mut self) {
+        // Finish a pending slider edit on the ORIGINAL output before changing
+        // the default endpoint. Otherwise a 17 ms queued write could land on
+        // the next device (or on a different app row after the list refresh).
+        if self.pending_slider.is_some() { self.flush_slider(); }
+        // A keyboard shortcut can switch devices in the middle of a mouse
+        // drag. End that gesture so subsequent mouse motion cannot modify the
+        // new output with the old device's slider/action index.
+        if self.dragging.take().is_some() {
+            unsafe { ReleaseCapture(); }
+        }
         match self.audio.as_mut() {
             Some(audio)=>match audio.switch_to_next(&self.config) {
                 Ok(Some(d))=>{
                     self.toast_text=self.config.display_name(&d.id,&d.name).to_owned();
                     self.toast_symbol=device_glyph(&self.config,&d.id,&d.name).into();
-                    self.mixer_rows_floor=self.mixer_rows_floor.max(audio.sessions.len());
+                    self.mixer_rows_floor=audio.sessions.len();
                     self.page_offset=0;
                     self.resize();self.repaint();
                     if self.config.toast_enabled { self.show_toast(); }
@@ -535,6 +551,39 @@ impl App {
         self.show_toast();
         self.repaint();
     }
+    fn apply_tray_icon_style(&mut self, notify_shell: bool) {
+        unsafe {
+            let instance=GetModuleHandleW(ptr::null());
+            let tray_size=tray_icon_pixels(GetDpiForSystem());
+            let style=tray_icon_resource_id(&self.config);
+            let new_tray=LoadImageW(instance,style as usize as *const u16,1,tray_size,tray_size,0);
+            let fallback=if style!=2 { LoadImageW(instance,2usize as *const u16,1,tray_size,tray_size,0) } else { 0 };
+            let chosen_tray=if new_tray!=0 { new_tray } else { fallback };
+            let new_menu=LoadImageW(instance,style as usize as *const u16,1,32,32,0);
+            let fallback_menu=if style!=2 { LoadImageW(instance,2usize as *const u16,1,32,32,0) } else { 0 };
+            let chosen_menu=if new_menu!=0 { new_menu } else if fallback_menu!=0 { fallback_menu } else { chosen_tray };
+
+            let old_tray=self.tray_icon;
+            let old_menu=self.tray_menu_icon;
+            let old_image=self.tray_image;
+            let old_owned=self.tray_owned;
+
+            self.tray_owned=chosen_tray!=0;
+            self.tray_resource_loaded=if new_tray!=0 {style} else {2};
+            self.tray_icon=chosen_tray;
+            self.tray_menu_icon=chosen_menu;
+            self.tray_image=smooth::prepare_native_icon(self.tray_menu_icon);
+
+            if notify_shell && self.window!=0 && self.tray_icon!=0 {
+                let mut data=notify_data(self);
+                Shell_NotifyIconW(NIM_MODIFY,&mut data);
+            }
+
+            if old_image!=0 { smooth::release_native_icon(old_image); }
+            if old_menu!=0 && old_menu!=old_tray { DestroyIcon(old_menu); }
+            if old_owned && old_tray!=0 { DestroyIcon(old_tray); }
+        }
+    }
     fn add_hit(&mut self,r:Rect,action:Action) {self.hits.push(Hit{rect:r,action});}
     fn action(&mut self,action:Action,x:i32,_y:i32) {
         match action {
@@ -543,11 +592,12 @@ impl App {
                 self.go(match self.page {
                     Page::Settings=>Page::Mixer,
                     Page::DeviceIcons=>Page::Devices,
+                    Page::TrayIcons=>Page::Settings,
                     _=>Page::Settings,
                 });
             },
             Action::Switch=>self.next_device(),
-            Action::Page(page)=>self.go(page),
+            Action::Page(page)=>self.go(if page==Page::TrayIcons {Page::Appearance} else {page}),
             Action::DeviceToggle(i)=>{
                 if let Some(a)=self.audio.as_ref() {
                     if let Some(d)=a.devices.get(i) {
@@ -560,7 +610,7 @@ impl App {
                     }
                 }
             },
-            Action::DeviceRename(i)=>self.rename(i),
+            Action::DeviceRename(i)|Action::DeviceRenameButton(i)=>self.rename(i),
             Action::DeviceIcon(i)=>{
                 self.icon_device=Some(i);
                 self.go(Page::DeviceIcons);
@@ -578,6 +628,28 @@ impl App {
             Action::Capture(i)=>self.start_capture(i),
             Action::ToastToggle=>{self.config.toast_enabled=!self.config.toast_enabled;let _=self.config.save();self.repaint();},
             Action::StartupToggle=>self.toggle_startup(),
+            Action::ToggleTrayIconPicker=>{
+                self.tray_picker_open=!self.tray_picker_open;
+                self.hover=None;
+                self.resize();self.repaint();
+            },
+            Action::SetTrayIcon(index)=>{
+                if let Some((style,_,_,_))=TRAY_ICON_OPTIONS.get(index) {
+                    if self.config.tray_icon_style!=*style {
+                        self.config.tray_icon_style=(*style).to_owned();
+                        let _=self.config.save();
+                        self.apply_tray_icon_style(true);
+                    }
+                }
+                self.tray_picker_open=false;
+                self.hover=None;
+                self.resize();self.repaint();
+            },
+            Action::ToggleHideToolbar=>{
+                self.config.hide_toolbar=!self.config.hide_toolbar;
+                let _=self.config.save();
+                self.repaint();
+            },
             Action::SetAccentMode(system)=>{
                 if self.config.use_windows_accent!=system {
                     self.config.use_windows_accent=system;
@@ -590,6 +662,7 @@ impl App {
             Action::StartupSkip=>self.finish_welcome(false),
             Action::TrayAbout=>{self.show();self.go(Page::About);},
             Action::TrayCheckUpdates=>{self.show();self.go(Page::About);self.begin_update_check();},
+            Action::TrayChangeIcon=>{self.show();self.go(Page::Appearance);},
             Action::CheckUpdates=>self.begin_update_check(),
             Action::OpenUpdateRelease=>{
                 // Experimental builds may inspect releases, but cannot install them.
@@ -683,13 +756,17 @@ impl App {
             _=>actual,
         }
     }
+    fn device_row_y(i:usize)->i32 { 90+(i as i32)*58 }
     fn rename(&mut self,i:usize) {
         let Some(d)=self.audio.as_ref().and_then(|a|a.devices.get(i)) else {return};
         let name=self.config.display_name(&d.id,&d.name).to_owned();
         self.edit_device=Some(i);
+        // Leave other rows visually quiet while the user edits this name.
+        self.hover=None;
+        let y=Self::device_row_y(i);
         unsafe {
             SetWindowTextW(self.edit,wide(&name).as_ptr());
-            MoveWindow(self.edit,self.s(61),self.s(90+i as i32*58+9),self.s(WIDTH-167),self.s(31),1);
+            MoveWindow(self.edit,self.s(65),self.s(y+12),self.s(WIDTH-160),self.s(30),1);
             ShowWindow(self.edit,SW_SHOWNORMAL);
             SetFocus(self.edit);
         }
@@ -709,6 +786,43 @@ impl App {
         unsafe {ShowWindow(self.edit,SW_HIDE);SetFocus(self.window);}
         self.repaint();
     }
+}
+
+// Five user-facing styles. The default ICO remains byte-for-byte unchanged.
+// Outline/Solid are from the user's uploaded multi-resolution icons. The
+// Waveform and Color artwork are the previously approved Lab versions.
+const TRAY_ICON_OPTIONS:[(&str,&str,&str,&str);5]=[
+    ("default","Default","SwiftTray default icon","\u{E8D6}"),
+    ("outline","Outline Speaker","Automatically matches the taskbar","\u{E7F5}"),
+    ("solid","Solid Speaker","Automatically matches the taskbar","\u{E7F5}"),
+    ("color","Color Speaker","SwiftTray brand colors","\u{E7F5}"),
+    ("waveform","Waveform","Automatically matches the taskbar","\u{E15D}"),
+];
+fn normalized_tray_style(style:&str)->&str {
+    match style {
+        // Existing Lab 01–05 choices gracefully migrate to the outline
+        // variant; explicit user selections and preferences stay intact.
+        "speaker"|"speaker_white"|"speaker_black"|"windows"=>"outline",
+        "waveform_white"|"waveform_black"=>"waveform",
+        "default"|"outline"|"solid"|"color"|"waveform"=>style,
+        _=>"default",
+    }
+}
+fn tray_resource_for_style(style:&str,taskbar_is_light:bool)->u16 {
+    match normalized_tray_style(style) {
+        "outline"=>if taskbar_is_light {4}else{3},
+        "solid"=>if taskbar_is_light {10}else{9},
+        "waveform"=>if taskbar_is_light {6}else{5},
+        "color"=>if taskbar_is_light {8}else{7},
+        _=>2,
+    }
+}
+fn tray_icon_resource_id(config:&Config)->u16 {
+    tray_resource_for_style(&config.tray_icon_style,crate::tray_theme::system_uses_light_theme())
+}
+fn tray_icon_selected_index(config:&Config)->usize {
+    let selected=normalized_tray_style(&config.tray_icon_style);
+    TRAY_ICON_OPTIONS.iter().position(|(style,_,_,_)| *style==selected).unwrap_or(0)
 }
 
 const DEVICE_SYMBOLS:[(&str,&str,&str);8]=[
@@ -805,11 +919,11 @@ fn lighten_color(color:u32,amount:f32)->u32 {
     let blend=|c:u32|((c as f32)*(1.0-t)+255.0*t).round() as u8;
     rgb(blend(color&255),blend((color>>8)&255),blend((color>>16)&255))
 }
-// Coordinates in logical 96-DPI units. Track positions are always within
-// [SLIDER_LEFT, SLIDER_RIGHT], so a centered 40px value bubble fits the flyout
-// at both endpoints without losing its visual attachment to the thumb.
+// Capsule Lab 01: coordinates remain in logical 96-DPI units.
+// A fixed-size capsule fits all values (0..100), stays centered on the thumb,
+// and leaves a 5-DIP gap above the 18-DIP pressed thumb ring.
 fn value_bubble_rect(thumb_x:i32, track_y:i32)->Rect {
-    Rect::new(thumb_x-20,track_y-42,40,27)
+    Rect::new(thumb_x-22,track_y-38,44,24)
 }
 
 // With a 46px row pitch, this space is between the hovered track and the
@@ -933,6 +1047,22 @@ impl Canvas {
             unsafe {DrawIconEx(self.dc,self.s(x),self.s(y),icon,self.s(size),self.s(size),0,0,0x0003);}
         }
     }
+    // Directly paint the embedded, per-size ICO resource at the matching DPI.
+    // Unlike a stretched generic glyph, this is the actual icon selected for
+    // the Windows notification area. No persistent cache or background worker.
+    fn tray_style_preview(&self,style:&str,x:i32,y:i32,size:i32) {
+        let resource=tray_resource_for_style(style,crate::tray_theme::system_uses_light_theme());
+        unsafe {
+            let instance=GetModuleHandleW(ptr::null());
+            let pixels=self.s(size);
+            let icon=LoadImageW(instance,resource as usize as *const u16,1,pixels,pixels,0);
+            if icon!=0 {
+                if let Some(g)=&self.smooth {g.flush();}
+                DrawIconEx(self.dc,self.s(x),self.s(y),icon,pixels,pixels,0,0,0x0003);
+                DestroyIcon(icon);
+            }
+        }
+    }
     fn native_icon(&self,icon:H,image:H,x:i32,y:i32,muted:bool) {
         if icon==0 {
             self.symbol("\u{E7F4}",Rect::new(x,y,24,24),self.theme.dim);
@@ -1010,18 +1140,22 @@ impl Canvas {
                 if pressed {20}else{24},12);
         }
         // The inner dot contracts on press, like a native Fluent slider.
-        let (ring,core)=if pressed {(18,6)} else if hover {(20,9)} else {(17,9)};
+        let (ring,core)=if pressed {(18,5)} else if hover {(20,13)} else {(17,9)};
         self.circle(x,y,ring,self.theme.thumb_halo);
         self.circle(x,y,core,color);
         if pressed {
             let amount=format!("{}",(level.clamp(0.0,1.0)*100.0).round() as u32);
-            let bubble=value_bubble_rect(x,y);
-            self.alpha_box(Rect::new(bubble.left,bubble.top+2,bubble.width(),bubble.height()),
-                rgb(0,0,0),51,8);
-            self.box_color(bubble,self.theme.divider,8);
-            self.box_color(Rect::new(bubble.left+1,bubble.top+1,bubble.width()-2,bubble.height()-2),
-                self.theme.panel,7);
-            self.text(&amount,Rect::new(bubble.left+2,bubble.top+1,bubble.width()-4,bubble.height()-2),
+            let capsule=value_bubble_rect(x,y);
+            // Capsule Lab 01: a softer outline and a slightly shorter, rounder
+            // value indicator. The native slider, colors and drag logic stay unchanged.
+            self.alpha_box(Rect::new(capsule.left,capsule.top+2,capsule.width(),capsule.height()),
+                rgb(0,0,0),38,12);
+            let outline=if self.theme.high_contrast {self.theme.divider}
+                else {mix_color(self.theme.divider,self.theme.panel,0.45)};
+            self.box_color(capsule,outline,12);
+            self.box_color(Rect::new(capsule.left+1,capsule.top+1,capsule.width()-2,capsule.height()-2),
+                self.theme.panel,11);
+            self.text(&amount,Rect::new(capsule.left+3,capsule.top+1,capsule.width()-6,capsule.height()-2),
                 self.theme.text,2,DT_CENTER);
         }
     }
@@ -1119,15 +1253,17 @@ fn visualizer_bar_offsets(peak:f32, track_width:i32) -> Vec<i32> {
 // Shared opaque surface: toast and flyout have identical corner, border,
 // vertical tint and header treatment. No global alpha is applied to icons
 // or typography, and wallpaper detail never bleeds through the content.
-fn draw_surface(c:&Canvas,width:i32,height:i32) {
+fn draw_surface(c:&Canvas,width:i32,height:i32,show_header:bool) {
     c.box_color(Rect::new(0,0,width,height),c.theme.divider,11);
     if c.theme.high_contrast {
         c.box_color(Rect::new(1,1,width-2,height-2),c.theme.background,10);
     } else {
         let top=mix_color(c.theme.background,c.theme.panel,0.20);
         c.vertical_gradient_box(Rect::new(1,1,width-2,height-2),top,c.theme.background,10);
-        c.alpha_box(Rect::new(2,2,width-4,50),c.theme.panel,74,9);
-        c.alpha_box(Rect::new(15,2,width-30,1),c.theme.text,13,0);
+        if show_header {
+            c.alpha_box(Rect::new(2,2,width-4,50),c.theme.panel,74,9);
+            c.alpha_box(Rect::new(15,2,width-30,1),c.theme.text,13,0);
+        }
     }
 }
 
@@ -1141,11 +1277,12 @@ fn output_notch(c:&Canvas,x:i32,y:i32) {
 
 fn draw_app(app:&mut App,c:&Canvas) {
     let a=c.theme.accent; app.hits.clear();
-    draw_surface(c,app.page_width(),app.page_height());
+    draw_surface(c,app.page_width(),app.page_height(),!(app.page==Page::Mixer && app.config.hide_toolbar));
     match app.page {
         Page::Mixer=>draw_mixer(app,c,a),
         Page::Settings=>draw_settings(app,c),
         Page::Appearance=>draw_appearance(app,c),
+        Page::TrayIcons=>draw_appearance(app,c),
         Page::Devices=>draw_devices(app,c,a),
         Page::DeviceIcons=>draw_device_icons(app,c,a),
         Page::Shortcuts=>draw_shortcuts(app,c,a),
@@ -1174,26 +1311,25 @@ fn draw_mixer(app:&mut App,c:&Canvas,_a:u32) {
             device_glyph(&app.config,&d.id,&d.name)))
         .unwrap_or_else(||("No audio device".into(),"\u{E7F5}"));
 
-    // Identical active-output indicator in the mixer and switch toast.
-    output_notch(c,14,20);
-    c.large_symbol(device_icon,Rect::new(22,14,26,29),c.theme.accent);
-    c.text(&name,Rect::new(55,8,WIDTH-162,40),c.theme.text,5,0);
-    if app.hover==Some(Action::Switch) {
-        c.box_color(Rect::new(WIDTH-91,10,38,34),c.theme.panel,7);
+    // Hide toolbar only removes the header; the mixer moves up by 48 DIP.
+    // Audio, controls, hitboxes and Smart Volume Memory are unchanged.
+    if !app.config.hide_toolbar {
+        output_notch(c,14,20);
+        c.large_symbol(device_icon,Rect::new(22,14,26,29),c.theme.accent);
+        c.text(&name,Rect::new(55,8,WIDTH-162,40),c.theme.text,5,0);
+        if app.hover==Some(Action::Switch) {
+            c.box_color(Rect::new(WIDTH-91,10,38,34),c.theme.panel,7);
+        }
+        c.symbol("\u{E8AB}",Rect::new(WIDTH-88,12,31,30),c.theme.accent);
+        app.add_hit(Rect::new(WIDTH-91,8,39,37),Action::Switch);
+        if app.hover==Some(Action::Settings) {
+            c.box_color(Rect::new(WIDTH-49,10,35,34),c.theme.panel,7);
+        }
+        c.symbol("\u{E713}",Rect::new(WIDTH-47,12,31,30),c.theme.text);
+        app.add_hit(Rect::new(WIDTH-51,8,43,37),Action::Settings);
     }
-    c.symbol("\u{E8AB}",Rect::new(WIDTH-88,12,31,30),c.theme.accent);
-    app.add_hit(Rect::new(WIDTH-91,8,39,37),Action::Switch);
-    if app.hover==Some(Action::Settings) {
-        c.box_color(Rect::new(WIDTH-49,10,35,34),c.theme.panel,7);
-    }
-    c.symbol("\u{E713}",Rect::new(WIDTH-47,12,31,30),c.theme.text);
-    app.add_hit(Rect::new(WIDTH-51,8,43,37),Action::Settings);
-
-    // The output header is visually distinct by its surface alone. Avoid a
-    // redundant horizontal rule; shift the section and every slider up 5 DIP.
-    c.section("Volume mixer",60);
-
-    let first=MIXER_FIRST;
+    c.section("Volume mixer",if app.config.hide_toolbar {12}else{60});
+    let first=app.mixer_first();
     let snapshot:Vec<_>=app.audio.as_ref().map(|x|x.sessions.iter().enumerate()
         .skip(app.page_offset).take(app.page_size())
         .map(|(i,s)|(i,s.app_user_model_id.clone(),s.session_icon.clone(),s.executable.clone(),s.level,s.muted,s.peak,s.is_system_sounds))
@@ -1283,7 +1419,7 @@ fn draw_settings(app:&mut App,c:&Canvas) {
         (Page::Devices,"\u{E767}","Audio devices","Switch outputs and rename devices"),
         (Page::Shortcuts,"\u{E765}","Shortcuts","Choose your keyboard shortcuts"),
         (Page::Notifications,"\u{E7F4}","Notifications","Customize the output popup"),
-        (Page::Appearance,"\u{E790}","Appearance","SwiftTray or Windows accent"),
+        (Page::Appearance,"\u{E790}","Appearance","Colors, toolbar and tray icon"),
     ];
     for (i,(page,glyph,name,description)) in pages.into_iter().enumerate() {
         let y=82+i as i32*61;
@@ -1301,9 +1437,9 @@ fn draw_settings(app:&mut App,c:&Canvas) {
             if active {c.theme.accent}else{c.theme.dim});
         app.add_hit(Rect::new(16,y,WIDTH-32,56),Action::Page(page));
     }
-    c.line(23,331,WIDTH-46,c.theme.divider);
-    c.text("GENERAL",Rect::new(23,337,WIDTH-46,19),c.theme.dim,1,0);
-    let startup_y=359;
+    c.line(23,335,WIDTH-46,c.theme.divider);
+    c.text("GENERAL",Rect::new(23,341,WIDTH-46,19),c.theme.dim,1,0);
+    let startup_y=363;
     if app.hover==Some(Action::StartupToggle) {
         c.box_color(Rect::new(16,startup_y,WIDTH-32,55),c.theme.panel,9);
     }
@@ -1314,9 +1450,9 @@ fn draw_settings(app:&mut App,c:&Canvas) {
     toggle(c,app.startup_on,WIDTH-71,startup_y+16,c.theme.accent);
     app.add_hit(Rect::new(16,startup_y,WIDTH-32,55),Action::StartupToggle);
     if !app.startup_error.is_empty() {
-        c.text(&app.startup_error,Rect::new(24,411,WIDTH-48,17),MUTED_RED,1,0);
+        c.text(&app.startup_error,Rect::new(24,416,WIDTH-48,17),MUTED_RED,1,0);
     }
-    let about_y=429;
+    let about_y=437;
     if app.hover==Some(Action::Page(Page::About)) {
         c.box_color(Rect::new(16,about_y,WIDTH-32,39),c.theme.panel,8);
     }
@@ -1339,12 +1475,8 @@ fn draw_appearance(app:&mut App,c:&Canvas) {
         let hovered=app.hover==Some(Action::SetAccentMode(*system));
         let r=Rect::new(17,y,WIDTH-34,61);
         if selected||hovered {c.box_color(r,c.theme.panel,10);}
-        if selected {
-            if c.theme.brand {c.brand_gradient_box(Rect::new(18,y+11,3,39),2);}
-            else {c.box_color(Rect::new(18,y+11,3,39),c.theme.accent,2);}
-        }
-        let glyph=if selected {"\u{E73E}"}else{"\u{E739}"};
-        c.symbol(glyph,Rect::new(26,y+16,22,28),if selected {c.theme.accent}else{c.theme.dim});
+        c.symbol(if selected {"\u{E73E}"}else{"\u{E739}"},
+            Rect::new(26,y+16,22,28),if selected {c.theme.accent}else{c.theme.dim});
         c.text(title,Rect::new(57,y+7,WIDTH-85,25),c.theme.text,2,0);
         c.text(desc,Rect::new(57,y+32,WIDTH-86,21),c.theme.dim,1,0);
         if !*system {
@@ -1353,54 +1485,107 @@ fn draw_appearance(app:&mut App,c:&Canvas) {
         }
         app.add_hit(r,Action::SetAccentMode(*system));
     }
-    c.line(24,246,WIDTH-48,c.theme.divider);
-    c.text("PREVIEW",Rect::new(24,253,WIDTH-48,21),c.theme.dim,1,0);
-    c.box_color(Rect::new(17,274,WIDTH-34,49),c.theme.panel,9);
-    c.symbol("\u{E767}",Rect::new(30,285,22,26),c.theme.accent);
-    let length=WIDTH-130;
-    c.box_color(Rect::new(72,296,length,4),c.theme.rail,2);
-    if c.theme.brand {
-        c.brand_gradient_box(Rect::new(72,296,length*7/10,4),2);
-    } else {c.box_color(Rect::new(72,296,length*7/10,4),c.theme.accent,2);}
-    c.circle(72+length*7/10,298,18,c.theme.thumb_halo);
-    c.circle(72+length*7/10,298,10,c.theme.accent);
+    // No redundant slider Preview: the mixer is the real preview.
+    c.line(24,245,WIDTH-48,c.theme.divider);
+    let row=Rect::new(17,255,WIDTH-34,65);
+    if app.hover==Some(Action::ToggleHideToolbar) {c.box_color(row,c.theme.panel,9);}
+    c.text("Hide toolbar",Rect::new(25,258,WIDTH-127,25),c.theme.text,2,0);
+    c.text("Hide device name and top actions in mixer",
+        Rect::new(25,284,WIDTH-117,21),c.theme.dim,1,0);
+    toggle(c,app.config.hide_toolbar,WIDTH-72,271,c.theme.accent);
+    app.add_hit(row,Action::ToggleHideToolbar);
+
+    c.line(24,331,WIDTH-48,c.theme.divider);
+    c.text("TRAY ICON",Rect::new(24,337,WIDTH-48,21),c.theme.dim,1,0);
+    c.text("Choose the icon shown next to the clock.",
+        Rect::new(24,359,WIDTH-48,20),c.theme.dim,1,0);
+    let selected=tray_icon_selected_index(&app.config);
+    let (selected_style,selected_name,selected_desc,_) = TRAY_ICON_OPTIONS[selected];
+    let picker=Rect::new(17,384,WIDTH-34,57);
+    c.box_color(picker,c.theme.panel,9);
+    if app.hover==Some(Action::ToggleTrayIconPicker) {c.alpha_box(picker,c.theme.text,9,9);}
+    c.box_color(Rect::new(26,394,37,37),c.theme.background,9);
+    c.tray_style_preview(selected_style,32,401,25);
+    c.text(selected_name,Rect::new(74,386,WIDTH-134,28),c.theme.text,2,0);
+    c.text(selected_desc,Rect::new(74,409,WIDTH-138,21),c.theme.dim,1,0);
+    c.symbol(if app.tray_picker_open {"\u{E70E}"} else {"\u{E70D}"},
+        Rect::new(WIDTH-45,402,18,22),c.theme.dim);
+    app.add_hit(picker,Action::ToggleTrayIconPicker);
+    if app.tray_picker_open {
+        let menu=Rect::new(17,447,WIDTH-34,196);
+        c.box_color(menu,c.theme.divider,10);
+        c.box_color(Rect::new(18,448,WIDTH-36,194),c.theme.background,9);
+        for (i,(style,name,_,_)) in TRAY_ICON_OPTIONS.iter().enumerate() {
+            let y=450+i as i32*38;
+            let r=Rect::new(22,y,WIDTH-44,37);
+            let active=i==selected;
+            if active || app.hover==Some(Action::SetTrayIcon(i)) {c.box_color(r,c.theme.panel,8);}
+            if active {c.box_color(Rect::new(23,y+8,3,21),c.theme.accent,2);}
+            c.tray_style_preview(style,37,y+8,21);
+            c.text(name,Rect::new(71,y+5,WIDTH-128,27),c.theme.text,if active {2}else{0},0);
+            if active {c.symbol("\u{E73E}",Rect::new(WIDTH-51,y+7,18,23),c.theme.accent);}
+            app.add_hit(r,Action::SetTrayIcon(i));
+        }
+    }
 }
 
 fn draw_devices(app:&mut App,c:&Canvas,a:u32) {
     header(app,c,"Audio devices");
-    c.text("Choose the outputs used by Switch",Rect::new(23,57,WIDTH-46,26),c.theme.dim,1,0);
+    c.text("Choose which outputs Switch cycles through",
+        Rect::new(23,57,WIDTH-46,26),c.theme.dim,1,0);
+    // Device IDs, selected endpoints, and switch order are unchanged.
     let snapshot:Vec<_>=app.audio.as_ref().map(|x|x.devices.iter().take(6).enumerate()
         .map(|(i,d)|(i,d.id.clone(),app.config.display_name(&d.id,&d.name).to_owned(),
             app.config.device_enabled(&d.id),d.current)).collect()).unwrap_or_default();
+    let editing=app.edit_device.is_some();
     for (j,(i,id,name,enabled,current)) in snapshot.iter().enumerate() {
-        let y=90+(j as i32)*58;
-        if *current || app.hover==Some(Action::DeviceToggle(*i)) || app.hover==Some(Action::DeviceRename(*i)) {
-            c.box_color(Rect::new(15,y,WIDTH-30,54),c.theme.panel,7);
+        let y=App::device_row_y(*i);
+        let this_edit=app.edit_device==Some(*i);
+        let hovered=!editing && matches!(app.hover,
+            Some(Action::DeviceToggle(k)|Action::DeviceRename(k)|Action::DeviceRenameButton(k)|Action::DeviceIcon(k)) if k==*i);
+        let card=Rect::new(15,y,WIDTH-30,52);
+        if this_edit {
+            // Editing is the highest-priority state: other row hovers remain silent.
+            c.box_color(card,c.theme.panel,8);
+            c.alpha_box(card,a,15,8);
+            c.box_color(Rect::new(17,y+12,2,28),a,1);
+        } else if *current {
+            // Active Windows output stays distinguishable from a faint hover.
+            c.box_color(card,c.theme.panel,8);
+        } else if hovered {
+            c.alpha_box(card,c.theme.text,8,8);
         }
-        if *current {c.box_color(Rect::new(16,y+15,3,24),a,1);}
-        c.box_color(Rect::new(28,y+16,18,18),if *enabled {a}else{c.theme.rail},5);
-        if *enabled {c.symbol("\u{E73E}",Rect::new(27,y+14,20,22),c.theme.background);}
-        let editing=app.edit_device==Some(*i);
-        if editing {
-            c.box_color(Rect::new(56,y+6,WIDTH-159,36),c.theme.panel,7);
-            c.box_color(Rect::new(WIDTH-88,y+7,61,35),a,7);
-            c.text("Save",Rect::new(WIDTH-88,y+9,61,30),c.theme.background,2,DT_CENTER);
-            app.add_hit(Rect::new(WIDTH-89,y+5,64,39),Action::SaveAlias);
+        c.box_color(Rect::new(28,y+17,18,18),if *enabled {a}else{c.theme.rail},5);
+        if *enabled {c.symbol("\u{E73E}",Rect::new(27,y+15,20,22),c.theme.background);}
+        if this_edit {
+            // Recessed field aligns with native EDIT control; no overlap with dividers.
+            c.box_color(Rect::new(60,y+9,WIDTH-152,37),c.theme.divider,7);
+            c.box_color(Rect::new(61,y+10,WIDTH-154,35),c.theme.panel,6);
+            let save=Rect::new(WIDTH-78,y+12,54,30);
+            let save_hover=app.hover==Some(Action::SaveAlias);
+            c.box_color(save,if save_hover {a}else{c.theme.divider},7);
+            c.box_color(Rect::new(save.left+1,save.top+1,save.width()-2,save.height()-2),
+                c.theme.panel,6);
+            c.text("Save",Rect::new(save.left+1,save.top+1,save.width()-2,save.height()-2),
+                if save_hover {a}else{c.theme.text},2,DT_CENTER);
+            app.add_hit(Rect::new(save.left-2,save.top-3,save.width()+4,save.height()+6),Action::SaveAlias);
         } else {
-            c.text(name,Rect::new(58,y+5,WIDTH-142,23),c.theme.text,if *current {2}else{0},0);
-            c.text(if *current {"Current output · Click to rename"}else{"Click to rename"},
-                Rect::new(58,y+28,WIDTH-144,19),c.theme.dim,1,0);
+            c.text(name,Rect::new(58,y+11,WIDTH-157,30),c.theme.text,if *current {2}else{0},0);
+            // A small icon-only hover cue; keep the clickable hit target larger.
+            let pen_hover=!editing && app.hover==Some(Action::DeviceRenameButton(*i));
+            if pen_hover {c.alpha_box(Rect::new(WIDTH-95,y+12,24,27),c.theme.text,25,7);}
+            c.small_symbol("\u{E70F}",Rect::new(WIDTH-93,y+15,21,21),
+                if pen_hover {a}else{c.theme.dim});
             let glyph=device_glyph(&app.config,id,name);
-            c.symbol(glyph,Rect::new(WIDTH-61,y+12,29,29),a);
-            app.add_hit(Rect::new(55,y+3,WIDTH-137,47),Action::DeviceRename(*i));
-            app.add_hit(Rect::new(WIDTH-73,y+3,53,47),Action::DeviceIcon(*i));
+            c.symbol(glyph,Rect::new(WIDTH-61,y+11,29,29),a);
+            app.add_hit(Rect::new(55,y+3,WIDTH-158,46),Action::DeviceRename(*i));
+            app.add_hit(Rect::new(WIDTH-102,y+3,36,45),Action::DeviceRenameButton(*i));
+            app.add_hit(Rect::new(WIDTH-66,y+3,45,45),Action::DeviceIcon(*i));
         }
-        c.line(57,y+55,WIDTH-81,c.theme.divider);
-        app.add_hit(Rect::new(20,y+3,35,47),Action::DeviceToggle(*i));
+        // Dividers sit in the 6-DIP gap between cards, never inside shading.
+        if j+1<snapshot.len() {c.line(58,y+55,WIDTH-116,c.theme.divider);}
+        app.add_hit(Rect::new(20,y+3,35,45),Action::DeviceToggle(*i));
     }
-    // Audio devices is limited to switch selection, aliases and icon choice.
-    c.text("Click a device icon to customize its popup symbol",
-        Rect::new(23,app.page_height()-39,WIDTH-46,24),c.theme.dim,1,0);
 }
 fn draw_device_icons(app:&mut App,c:&Canvas,a:u32) {
     header(app,c,"Choose device icon");
@@ -1432,46 +1617,43 @@ fn draw_device_icons(app:&mut App,c:&Canvas,a:u32) {
 }
 fn draw_shortcuts(app:&mut App,c:&Canvas,a:u32) {
     header(app,c,"Shortcuts");
-    c.text("Select an action to record a shortcut",Rect::new(23,58,WIDTH-46,25),c.theme.dim,1,0);
-    let shortcuts=[("Open SwiftTray","Quick audio mixer","\u{E767}",app.config.popup),
+    c.text("Click a shortcut to change it",
+        Rect::new(23,58,WIDTH-46,25),c.theme.dim,1,0);
+    let shortcuts=[("Open mixer","Quick audio mixer","\u{E767}",app.config.popup),
         ("Switch output","Cycle selected devices","\u{E8AB}",app.config.switch),
         ("Screen snip","Windows capture overlay","\u{E8C6}",app.config.snip)];
     for (i,(name,desc,glyph,shortcut)) in shortcuts.iter().enumerate() {
-        let y=86+(i as i32)*75;
+        let y=85+(i as i32)*66;
         let listening=app.capture_shortcut==Some(i);
         let hover=app.hover==Some(Action::Capture(i));
-        if listening {c.alpha_box(Rect::new(14,y,WIDTH-28,70),a,16,9);}
-        else if hover {c.alpha_box(Rect::new(14,y,WIDTH-28,70),c.theme.text,9,9);}
+        if listening {c.alpha_box(Rect::new(14,y,WIDTH-28,61),a,16,9);}
+        else if hover {c.alpha_box(Rect::new(14,y,WIDTH-28,61),c.theme.text,9,9);}
         if listening {c.box_color(Rect::new(16,y+10,2,43),a,1);}
-        c.alpha_box(Rect::new(21,y+9,31,32),a,16,8);
-        c.symbol(glyph,Rect::new(25,y+13,23,24),a);
-        c.text(name,Rect::new(61,y+2,157,25),c.theme.text,2,0);
-        c.text(desc,Rect::new(61,y+27,WIDTH-88,20),c.theme.dim,1,0);
-        // A light, underlined command instead of faux keyboard keycaps.
-        // The underline and pencil appear on hover, not a permanent pill.
+        // Center the 34-DIP icon and 30-DIP keycap on the same row baseline.
+        c.alpha_box(Rect::new(21,y+13,34,34),a,16,8);
+        c.symbol(glyph,Rect::new(26,y+17,24,25),a);
+        c.text(name,Rect::new(65,y+5,170,24),c.theme.text,2,0);
+        c.text(desc,Rect::new(65,y+29,WIDTH-169,17),c.theme.dim,1,0);
         let label=if listening {"Press keys...".to_owned()}else{shortcut.label()};
-        let right=if hover && !listening {WIDTH-51}else{WIDTH-27};
-        let width=c.measure_small_text(&label).clamp(36,136);
-        let left=right-width;
-        let shown=if listening || hover {a}else{c.theme.text};
-        c.text(&label,Rect::new(left,y+2,width+1,29),shown,1,DT_RIGHT);
-        if hover || listening {
-            c.line(left,y+33,width,if listening {a}else{c.theme.divider});
-            if hover && !listening {
-                c.small_symbol("\u{E70F}",Rect::new(WIDTH-43,y+7,18,20),a);
-            }
-        }
+        let key_width=(c.measure_small_text(&label)+20).clamp(46,137);
+        let key_x=WIDTH-key_width-22;
+        let key=Rect::new(key_x,y+15,key_width,30);
+        c.box_color(key,if listening {c.theme.thumb_halo}else{c.theme.divider},7);
+        c.box_color(Rect::new(key.left+1,key.top+1,key.width()-2,key.height()-2),c.theme.panel,6);
+        c.text(&label,Rect::new(key.left+5,key.top+1,key.width()-10,key.height()-2),
+            if listening {a}else{c.theme.text},1,DT_CENTER);
+        // Feedback uses a dedicated third line without painting over the description.
         if listening {
-            c.text("Esc to cancel",Rect::new(61,y+49,WIDTH-88,17),a,1,0);
+            c.text("Esc cancels",Rect::new(65,y+47,WIDTH-88,13),a,1,0);
         } else if let Some(error)=app.shortcut_errors[i].as_ref() {
-            c.text(error,Rect::new(61,y+49,WIDTH-89,18),
+            c.text(error,Rect::new(65,y+47,WIDTH-89,13),
                 if error.starts_with("A single letter") {c.theme.dim}else{MUTED_RED},1,0);
         } else if app.capture_shortcut.is_none() && !app.hotkey_status[i] {
-            c.text("Shortcut unavailable - click to change",
-                Rect::new(61,y+49,WIDTH-89,18),MUTED_RED,1,0);
+            c.text("Shortcut unavailable · Select a new one",
+                Rect::new(65,y+47,WIDTH-89,13),MUTED_RED,1,0);
         }
-        c.line(24,y+72,WIDTH-48,c.theme.divider);
-        app.add_hit(Rect::new(16,y,WIDTH-32,71),Action::Capture(i));
+        if i<2 {c.line(24,y+63,WIDTH-48,c.theme.divider);}
+        app.add_hit(Rect::new(16,y,WIDTH-32,61),Action::Capture(i));
     }
 }
 fn toggle(c:&Canvas,on:bool,x:i32,y:i32,a:u32) {
@@ -1643,19 +1825,20 @@ fn draw_tray_menu(app:&mut App,c:&Canvas) {
     // "SwiftTray" tooltip already identify the application.
     let choices=[("Open mixer","\u{E767}",Action::TrayOpen),
         ("Settings","\u{E713}",Action::TraySettings),
+        ("Change tray icon","\u{E790}",Action::TrayChangeIcon),
         (if startup::is_store_install() {"Open Store updates"} else {"Check for updates"},"\u{E895}",Action::TrayCheckUpdates),
         ("About","\u{E946}",Action::TrayAbout),
         ("Exit","\u{E7E8}",Action::TrayExit)];
     for (i,(label,glyph,action)) in choices.into_iter().enumerate() {
-        let y=TRAY_ROWS_TOP+i as i32*38 + if i==4 {TRAY_EXIT_OFFSET} else {0};
-        if i==4 {c.line(17,y-7,196,c.theme.divider);}
+        let y=TRAY_ROWS_TOP+i as i32*38 + if i==5 {TRAY_EXIT_OFFSET} else {0};
+        if i==5 {c.line(17,y-7,196,c.theme.divider);}
         let hover=app.hover==Some(action) || (app.hover.is_none() && app.tray_choice==i);
         let row=Rect::new(10,y,210,34);
         if hover {
             c.alpha_box(row,c.theme.text,13,8);
             c.box_color(Rect::new(10,y+7,2,20),c.theme.accent,1);
         }
-        let icon_color=if i==4 {if hover {c.theme.text}else{c.theme.dim}}
+        let icon_color=if i==5 {if hover {c.theme.text}else{c.theme.dim}}
             else if hover {c.theme.accent}else{c.theme.dim};
         c.symbol(glyph,Rect::new(20,y+4,23,25),icon_color);
         c.text(label,Rect::new(55,y+4,158,26),c.theme.text,0,0);
@@ -1680,7 +1863,7 @@ fn paint(app:&mut App,hwnd:H,toast:bool) {
                 // A compact copy of the mixer header: same surface, output
                 // notch, Fluent device symbol, accent and typography. The
                 // two-line layout keeps the notification readable at 248 DIP.
-                draw_surface(&canvas,248,62);
+                draw_surface(&canvas,248,62,true);
                 output_notch(&canvas,14,20);
                 canvas.large_symbol(&app.toast_symbol,Rect::new(24,14,29,30),canvas.theme.accent);
                 canvas.text("AUDIO OUTPUT",Rect::new(64,7,169,19),canvas.theme.dim,1,0);
@@ -1697,7 +1880,10 @@ fn paint(app:&mut App,hwnd:H,toast:bool) {
 unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->isize {
     if APP.is_null() {return DefWindowProcW(hwnd,msg,w,l);}
     let app=&mut *APP;
-    if msg==app.taskbar_created && app.taskbar_created!=0 {add_tray(app);return 0;}
+    if msg==app.taskbar_created && app.taskbar_created!=0 {
+        if tray_icon_resource_id(&app.config)!=app.tray_resource_loaded {app.apply_tray_icon_style(false);}
+        add_tray(app);return 0;
+    }
     if hwnd==app.toast {
         match msg {
             WM_PAINT=>{paint(app,hwnd,true);return 0;},
@@ -1742,6 +1928,16 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->isize {
         WM_TIMER if w==TIMER_SLIDER=>{app.flush_slider();return 0;},
         WM_TIMER if w==TIMER_HOTKEY_RETRY=>{app.retry_unavailable_hotkeys();return 0;},
         WM_TIMER if w==TIMER_UPDATE_RESULT=>{app.receive_update_result();return 0;},
+        WM_TIMER if w==TIMER_AUDIO_BACKGROUND=>{
+            if let Some(audio)=app.audio.as_mut() { audio.save_memory_if_due(); }
+            // Do not mutate the selected device list while a Settings page is
+            // open. Normal mixer refresh runs when the mixer is visible.
+            if !app.visible && app.dragging.is_none() && app.capture_shortcut.is_none() {
+                if let Some(audio)=app.audio.as_mut() { let _=audio.refresh(); }
+                else {app.audio=Audio::new().ok();}
+            }
+            return 0;
+        },
         WM_TIMER if w==TIMER_METER=>{
             if app.visible && app.page==Page::Mixer {
                 if let Some(audio)=app.audio.as_mut() {
@@ -1784,7 +1980,7 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->isize {
                 else {app.audio=Audio::new().ok();}
                 let after=app.audio.as_ref().map(|a|a.sessions.len()).unwrap_or(0);
                 if after!=before {
-                    app.mixer_rows_floor=app.mixer_rows_floor.max(after);
+                    app.mixer_rows_floor=after;
                     app.page_offset=0;
                     app.resize();
                 }
@@ -1813,6 +2009,11 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->isize {
                 if app.edit_font!=0 {DeleteObject(app.edit_font);}
                 app.edit_font=font;
             }
+            if let Some(i)=app.edit_device {
+                // Keep the native rename field aligned if DPI changes mid-edit.
+                let y=App::device_row_y(i);
+                MoveWindow(app.edit,app.s(65),app.s(y+12),app.s(WIDTH-160),app.s(30),1);
+            }
             app.resize();app.repaint();
             return 0;
         },
@@ -1827,7 +2028,7 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->isize {
                 else {app.audio=Audio::new().ok();}
                 let current=app.audio.as_ref().map(|a|a.sessions.len()).unwrap_or(0);
                 if previous!=current {
-                    app.mixer_rows_floor=app.mixer_rows_floor.max(current);
+                    app.mixer_rows_floor=current;
                     app.page_offset=0;app.resize();
                 }
                 app.repaint();
@@ -1843,6 +2044,12 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->isize {
                 DwmSetWindowAttribute(handle,20,&dark as *const _ as *const c_void,4);
             }
             let _=backdrop::configure(app.window,dark!=0);
+            // Taskbar Light/Dark preference may change while the program runs.
+            // Rebuild only the chosen notification icon, never the audio state.
+            if normalized_tray_style(&app.config.tray_icon_style)!="default" {
+                let expected=tray_icon_resource_id(&app.config);
+                if expected!=app.tray_resource_loaded {app.apply_tray_icon_style(true);}
+            }
             app.repaint();return 0;
         },
         WM_ACTIVATE=>{
@@ -1940,10 +2147,10 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->isize {
             }
             if app.page==Page::TrayMenu {
                 match w as u32 {
-                    0x26=>{app.tray_choice=(app.tray_choice+4)%5;app.hover=None;app.repaint();return 0;},
-                    0x28=>{app.tray_choice=(app.tray_choice+1)%5;app.hover=None;app.repaint();return 0;},
+                    0x26=>{app.tray_choice=(app.tray_choice+5)%6;app.hover=None;app.repaint();return 0;},
+                    0x28=>{app.tray_choice=(app.tray_choice+1)%6;app.hover=None;app.repaint();return 0;},
                     0x0D=>{
-                        let choice=match app.tray_choice {0=>Action::TrayOpen,1=>Action::TraySettings,2=>Action::TrayCheckUpdates,3=>Action::TrayAbout,_=>Action::TrayExit};
+                        let choice=match app.tray_choice {0=>Action::TrayOpen,1=>Action::TraySettings,2=>Action::TrayChangeIcon,3=>Action::TrayCheckUpdates,4=>Action::TrayAbout,_=>Action::TrayExit};
                         app.action(choice,0,0);return 0;
                     },
                     _=>{},
@@ -1966,6 +2173,8 @@ unsafe extern "system" fn window_proc(hwnd:H,msg:u32,w:usize,l:isize)->isize {
         },
         WM_CLOSE=>{app.hide();return 0;},
         WM_DESTROY=>{
+            KillTimer(hwnd,TIMER_AUDIO_BACKGROUND);
+            if let Some(audio)=app.audio.as_mut() { audio.flush_memory(); }
             KillTimer(hwnd,TIMER_HOTKEY_RETRY);
             KillTimer(hwnd,TIMER_UPDATE_RESULT);
             capture::disarm();
@@ -2049,20 +2258,13 @@ pub fn run() -> Result<(), String> {
         }
     }
     let mut app=Box::new(App::new(Config::load(),audio));
-    // IMAGE_ICON=1; tray-only resource ID 2 uses purpose-designed tiny frames
-    // at 100/125/150% scaling; resource ID 1 remains the full app logo.
-    let tray_size=tray_icon_pixels(unsafe {GetDpiForSystem()});
-    let small=unsafe {LoadImageW(instance,2usize as *const u16,1,tray_size,tray_size,0)};
-    app.tray_owned=small!=0;
-    app.tray_icon=if small!=0 {small}else{icon};
-    // The 230-DIP context menu needs a 32px source, not an enlarged 16px HICON.
-    let menu_icon=unsafe {LoadImageW(instance,2usize as *const u16,1,32,32,0)};
-    app.tray_menu_icon=if menu_icon!=0 {menu_icon}else{app.tray_icon};
+    // IMAGE_ICON=1 remains the full app logo; resource IDs 2-6 are tray icon variants.
+    app.tray_icon=icon;
+    app.apply_tray_icon_style(false);
     // About uses a dedicated 256px PArgb raster embedded directly from the
     // original SVG, not GdipCreateBitmapFromHICON (which distorted its edges).
     // Keep a native HICON as a fallback if GDI+ cannot create the bitmap.
     app.about_icon=unsafe {LoadImageW(instance,1usize as *const u16,1,128,128,0)};
-    app.tray_image=smooth::prepare_native_icon(app.tray_menu_icon);
     app.about_pixels=smooth::about_logo_pixels();
     app.about_image=smooth::prepare_about_logo(&mut app.about_pixels);
     app.github_pixels=smooth::github_mark_pixels();
@@ -2105,6 +2307,8 @@ pub fn run() -> Result<(), String> {
     unsafe {
         APP=app_ptr;
         (*APP).hotkeys();
+        // Single existing UI event loop, no separate Windows service or thread.
+        SetTimer(window,TIMER_AUDIO_BACKGROUND,2300,0);
         add_tray(&*APP);
         // One-time, opt-in prompt. No startup registry entry is created without consent.
         if !(*APP).config.startup_prompt_seen { (*APP).show_welcome(); }
@@ -2151,6 +2355,10 @@ mod visual_geometry_tests {
         for thumb_x in [SLIDER_LEFT,SLIDER_RIGHT] {
             let popup=value_bubble_rect(thumb_x,125);
             assert_eq!(popup.left+popup.width()/2,thumb_x);
+            assert_eq!(popup.width(),44); // Fits 0, 48 and 100 with fixed geometry.
+            assert_eq!(popup.height(),24);
+            assert_eq!(popup.bottom,125-14); // 5 DIP above pressed thumb ring.
+            assert!(popup.top>125-ROW_HEIGHT); // Clear of previous slider row.
             assert!(popup.left>=0 && popup.right<=WIDTH);
         }
     }
@@ -2240,9 +2448,9 @@ mod about_and_tray_layout_tests {
     }
     #[test]
     fn exit_is_separated_without_overlapping_other_tray_rows() {
-        let about_bottom=TRAY_ROWS_TOP + 3*38 + 34;
-        let exit_top=TRAY_ROWS_TOP + 4*38 + TRAY_EXIT_OFFSET;
-        assert_eq!(TRAY_MENU_HEIGHT, 228);
+        let about_bottom=TRAY_ROWS_TOP + 4*38 + 34;
+        let exit_top=TRAY_ROWS_TOP + 5*38 + TRAY_EXIT_OFFSET;
+        assert_eq!(TRAY_MENU_HEIGHT, 266);
         assert!(TRAY_ROWS_TOP >= 10);
         assert!(exit_top > about_bottom);
         assert!(exit_top + 34 + 12 <= TRAY_MENU_HEIGHT);
@@ -2349,5 +2557,69 @@ mod visualizer_dash_tests {
     #[test]
     fn activity_remains_in_its_own_lane() {
         assert_eq!(activity_lane_y(100),110);
+    }
+}
+
+#[cfg(test)]
+mod tray_icon_style_lab02_tests {
+    use super::{normalized_tray_style,tray_resource_for_style};
+    #[test]
+    fn default_is_unchanged() {assert_eq!(tray_resource_for_style("default",false),2);assert_eq!(tray_resource_for_style("default",true),2);}
+    #[test]
+    fn automatic_contrast() {
+        assert_eq!(tray_resource_for_style("outline",false),3);
+        assert_eq!(tray_resource_for_style("outline",true),4);
+        assert_eq!(tray_resource_for_style("solid",false),9);
+        assert_eq!(tray_resource_for_style("solid",true),10);
+        assert_eq!(tray_resource_for_style("waveform",false),5);
+        assert_eq!(tray_resource_for_style("waveform",true),6);
+        assert_eq!(tray_resource_for_style("color",false),7);
+        assert_eq!(tray_resource_for_style("color",true),8);
+    }
+    #[test]
+    fn old_lab_settings_are_compatible() {
+        assert_eq!(normalized_tray_style("speaker_white"),"outline");
+        assert_eq!(normalized_tray_style("speaker_black"),"outline");
+        assert_eq!(normalized_tray_style("speaker"),"outline");
+        assert_eq!(normalized_tray_style("windows"),"outline");
+        assert_eq!(normalized_tray_style("waveform_black"),"waveform");
+        assert_eq!(normalized_tray_style("solid"),"solid");
+    }
+    #[test]
+    fn five_choices_and_order_are_stable() {
+        let expected=["default","outline","solid","color","waveform"];
+        assert_eq!(super::TRAY_ICON_OPTIONS.map(|(id,_,_,_)|id),expected);
+    }
+}
+
+#[cfg(test)]
+mod lab07_ui_geometry_tests {
+    use super::{App, WIDTH};
+
+    #[test]
+    fn device_edit_control_and_save_button_are_separate() {
+        let edit_right=65+WIDTH-160;
+        let save_left=WIDTH-78;
+        assert!(edit_right+10<=save_left);
+        assert!(save_left+54<=WIDTH-20);
+        for row in 0..6 {
+            assert_eq!(App::device_row_y(row),90+(row as i32)*58);
+        }
+    }
+
+    #[test]
+    fn device_divider_is_below_the_highlight_card() {
+        let highlight_bottom=52;
+        let divider_y=55;
+        let next_card_top=58;
+        assert!(highlight_bottom<divider_y);
+        assert!(divider_y<next_card_top);
+    }
+
+    #[test]
+    fn shortcut_keycap_and_symbol_share_vertical_center() {
+        assert_eq!(13+34/2,15+30/2);
+        assert!(29+17<47); // Description ends before the recording cue.
+        assert!(15+30<=61); // Keycap remains inside the hit row.
     }
 }

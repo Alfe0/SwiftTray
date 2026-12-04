@@ -16,7 +16,7 @@
 
 SwiftTray keeps essential audio controls within easy reach of the Windows system tray. Adjust individual application volumes, switch between selected output devices, and open Windows screen capture—all from a compact native interface.
 
-**Source version:** `v1.0.2`  
+**Source version:** `v1.1.0`  
 **Latest published download:** [GitHub Releases](https://github.com/Alfe0/SwiftTray/releases/latest)
 
 > **Microsoft Store:** SwiftTray is available through Microsoft Store. Store installations are updated through Microsoft Store, not by replacing the EXE from GitHub. Production Store updates are distributed via Microsoft Store certification, independently of GitHub Releases.
@@ -25,22 +25,26 @@ SwiftTray keeps essential audio controls within easy reach of the Windows system
 
 - **Per-app audio mixer** — Adjust and mute individual application volumes from a compact flyout, with live activity indicators.
 - **Audio output switching** — Choose which output devices participate in switching, then cycle between them with a customizable shortcut.
+- **Smart Volume Memory** — Remember app volume and mute separately for each output device.
 - **Global keyboard shortcuts** — Configure shortcuts to open SwiftTray, switch output devices, or invoke Windows screen capture.
 - **System tray integration** — Keep audio controls available without a large application window.
-- **Windows 11 design** — A dark, compact native interface with SwiftTray gradient or Windows accent color options.
-- **Personal preferences** — Configure device aliases, output notifications, shortcuts, and optional launch at sign-in.
+- **Windows 10/11 design** — A dark, compact native interface with SwiftTray gradient or Windows accent color options.
+- **Personal preferences** — Configure device aliases, output notifications, shortcuts, tray style, mixer toolbar and optional launch at sign-in.
 - **Small native application** — Built with Rust and Win32/GDI+, without an Electron or WebView-based interface.
 - **Open source** — Released under the MIT License.
 
-## What's new in v1.0.2
+## What's new in v1.1.0 — pending publication
 
-- Corrected Windows 10 icon rendering and validated the core audio flyout on a Windows 10 VM (exact build unrecorded) and Windows 11 on a physical PC.
-- Preserved output switching, per-app mixer, and output notifications; improved notification visibility in borderless games.
-- Added opt-in GitHub portable self-update flow with pre-download SHA256 checks, rollback and duplicate-installer protection; the release operator must validate live installation/rollback before publishing.
-- Routed Store installs to Microsoft Store updates and registered a packaged startup task; the release operator must validate the MSIX on Windows before publishing.
-- Tightened GitHub release gates to prevent unreviewed publishing. Fixed the singular "1 more app" label.
+- **Smart Volume Memory** stores application volume and mute independently for each output device, with persistence across app and PC restarts.
+- Refined volume sliders (Normal 9 / Hover 13 / Drag 5) and the on-drag percentage capsule.
+- Added five tray icon styles: Default, Outline Speaker, Solid Speaker, Color Speaker and Waveform.
+- Added the optional **Hide toolbar** mixer setting and polished device, shortcuts and appearance screens.
+- Preserved device aliases, keyboard shortcuts, app mixer, screenshot command and distinct GitHub/Store update paths.
+- Validated the experimental EXE on Windows 11 and a local signed MSIX **in-place** upgrade from 1.0.2.0 to 1.0.3.0 on a Windows 10 VM. These are valuable smoke tests, **not** certification of this new v1.1.0 build.
 
-Prior v1.0.1 polished the app/tray icon and added MSIX/icon build assets. The Windows application and Microsoft Store listing share the same visual identity. **Unsigned MSIX files produced by CI are build artifacts, not direct-install releases**.
+**Release status:** Source candidate only. The v1.1.0 Windows build, portable updater, packaged startup, and Microsoft Store submission must still pass release checks. A Windows 10 clean install and Discord switching test were deferred. Store package identity must remain unchanged.
+
+Prior v1.0.2 addressed Windows 10 icon rendering, the GitHub updater and packaged startup plumbing; v1.0.1 improved the brand icon resources. **Unsigned MSIX files generated for Microsoft Store review are not direct-install packages.**
 
 ## Download and run
 
@@ -64,7 +68,7 @@ cargo test --release --locked
 cargo build --release --locked
 ```
 
-`BUILD.bat` copies the built executable to `dist\SwiftTray.exe`.
+`BUILD.bat` runs the controlled release-candidate builder, which places `SwiftTray.exe` and its SHA256 file under `dist\Release-Candidate`; it does not publish anything.
 
 ### MSIX packaging
 
@@ -84,14 +88,14 @@ In an **official portable GitHub build**, selecting **Check for updates** querie
 
 **Experimental builds** compiled with `SWIFTTRAY_EXPERIMENTAL_BUILD=1` can query release information but cannot self-install. **Microsoft Store** installations show **Open Store updates** and delegate updates to Microsoft Store.
 
-Official GitHub Actions builds embed this repository address. For a local build, set `SWIFTTRAY_GITHUB_REPO` before building:
+Official GitHub Actions and the included `BUILD.bat` release-candidate builder embed this repository address. For a manual `cargo build`, set `SWIFTTRAY_GITHUB_REPO` before building:
 
 ```cmd
 set SWIFTTRAY_GITHUB_REPO=Alfe0/SwiftTray
 BUILD.bat
 ```
 
-Builds without that setting may display `Update source not configured` when the user selects **Check for updates**. The separate QA archive provides isolated test instructions; ordinary end users should not build or run release tools.
+Manually compiled builds without that setting may display `Update source not configured` when the user selects **Check for updates**. Ordinary end users should download a published build instead of running release tools.
 
 ## Configuration
 
@@ -101,7 +105,7 @@ Settings are stored in `%LOCALAPPDATA%\SwiftTray\settings.json`. A `settings.jso
 
 ## Compatibility and known limitations
 
-- **Target platform:** Windows 11 x64 and Windows 10 x64 (22H2 recommended). Core-function smoke tests on one Windows 10 VM and one Windows 11 PC passed; broad device compatibility and ARM64 have not been validated.
+- **Target platform:** Windows 11 x64 and Windows 10 x64 (22H2 recommended). The experimental candidate passed broad Windows 11 usage tests and a signed 1.0.2.0-to-1.0.3.0 upgrade on a Windows 10 VM; the actual v1.1.0 distribution outputs still require separate verification. Broad device compatibility and ARM64 have not been validated.
 - Audio output switching uses the Windows `IPolicyConfig` COM interface, which is undocumented and may change in future Windows releases.
 - Screen capture invokes the Windows `Win + Shift + S` behavior. Elevated or protected windows may restrict simulated keyboard input.
 - Audio sessions can appear or disappear as applications start, stop, or produce sound. The activity indicator is an estimate, not a calibrated loudness measurement.

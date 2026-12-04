@@ -17,9 +17,9 @@ The script runs Rust tests and compiles SwiftTray, then stages and creates an **
 
 `packaging/msix/Output/MohammedAlfehaid.SwiftTray_<version>.0_x64.msix`
 
-`tools/Prepare-Release.ps1 -Version 1.0.X -Apply` synchronizes Cargo, lockfile,
+`tools/Prepare-Release.ps1 -Version 1.1.0 -Apply` synchronizes Cargo, lockfile,
 MSIX manifest and README source version. The MSIX version is `major.minor.patch.0`.
-Before publishing, `tools/Assert-Release-Version.ps1 -Tag v1.0.X` verifies consistency.
+Before publishing, `tools/Assert-Release-Version.ps1 -Tag v1.1.0` verifies consistency.
 
 ## GitHub Actions
 
@@ -41,8 +41,8 @@ replace Store-managed updates.
   signs packages it distributes.
 - The sandbox self-signed test package and `.cer` are separate test-only files.
   Do not trust the test certificate on a production Windows installation.
-- `Start with Windows` and update-in-place from the old MSIX still require
-  separate tests. A clean Sandbox install is not proof of in-place update.
+- The Windows 10 VM successfully upgraded a **test-signed** MSIX from 1.0.2.0 to 1.0.3.0 without losing the device alias. This does not certify v1.1.0.0 or its startup behavior.
+- `Start with Windows` on the final v1.1.0.0 package and actual Store certification still need verification. A clean install alone is never proof of a safe upgrade.
 - Keep the current Partner Center submission unchanged until the next release
   procedure is agreed upon.
 - Before uploading to the Store, review Windows App Certification Kit results.

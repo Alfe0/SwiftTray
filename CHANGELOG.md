@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.1.0] — 2026-12-04
+
+- Add per-output-device Smart Volume Memory for application volume and mute, with persistence across application and Windows restarts.
+- Refine slider thumb states (Normal 9, Hover 13, Drag 5) and add a drag percentage capsule.
+- Provide five selectable system tray icon designs while keeping the original Default icon.
+- Add the optional mixer `Hide toolbar` preference and polish Appearance, Audio devices and Shortcuts views.
+- Preserve existing user preferences, device aliases, hotkeys, default device switching and Store/GitHub update separation.
+- Perform successful Windows 11 candidate smoke tests and Windows 10 VM MSIX 1.0.2.0-to-1.0.3.0 upgrade test, with remaining release validation pending.
+
+
 ## [1.0.2]
 
 - Improve Windows 10 interface-icon compatibility while retaining the Windows 11 experience.
